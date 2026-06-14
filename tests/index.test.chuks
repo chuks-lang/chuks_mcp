@@ -1,0 +1,505 @@
+// ─── chuks_mcp tests ────────────────────────────────────────────────────────
+
+import { McpServer, Param, mcp } from "../src/index.chuks"
+import { json } from "std/json"
+import { test } from "std/test"
+
+var passed: int = 0
+var failed: int = 0
+var failures: []string = []
+
+function check(label: string, condition: bool): void {
+    if (condition) {
+        passed = passed + 1
+    } else {
+        failed = failed + 1
+        failures.push(label)
+        println("  FAIL: " + label)
+    }
+}
+
+println("=== chuks_mcp test suite ===\n")
+
+var start: int = test.now()
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 1. Param schema helpers
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+println("── Param helpers ──")
+
+var ps: any = Param.string("A name")
+check("Param.string type",        ps.type == "string")
+check("Param.string description", ps.description == "A name")
+
+var pi: any = Param.int("Count")
+check("Param.int type",           pi.type == "integer")
+check("Param.int description",    pi.description == "Count")
+
+var pn: any = Param.number("Score")
+check("Param.number type",        pn.type == "number")
+
+var pb: any = Param.boolean("Active")
+check("Param.boolean type",       pb.type == "boolean")
+
+var pa: any = Param.array("Tags", { "type": "string" })
+check("Param.array type",         pa.type == "array")
+check("Param.array items",        pa.items.type == "string")
+
+var po: any = Param.object("Address", { "street": { "type": "string" } })
+check("Param.object type",        po.type == "object")
+check("Param.object properties",  po.properties.street.type == "string")
+
+var pe: any = Param.enum("Status", ["active", "inactive"])
+check("Param.enum type",          pe.type == "string")
+check("Param.enum values",        pe.enum.length == 2)
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 2. McpServer creation
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+println("\n── McpServer creation ──")
+
+var server: any = new McpServer("test-server")
+check("server name",    server.name() == "test-server")
+check("server version", server.version() == "1.0.0")
+
+var server2: any = new McpServer("custom", { "version": "2.5.0", "instructions": "Be helpful" })
+check("custom version",      server2.version() == "2.5.0")
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 3. Factory: mcp.createServer()
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+println("\n── Factory ──")
+
+var fromFactory: any = mcp.createServer("factory-server")
+check("factory creates server",  fromFactory.name() == "factory-server")
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 4. Tool registration & tools/list
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+println("\n── Tool registration ──")
+
+var s: any = new McpServer("tool-test")
+
+// Full form: name, description, schema, handler
+s.tool("getUser", "Get a user by ID", {
+    "userId": Param.string("The user ID"),
+}, function(params: any): any {
+    return { "id": params["userId"], "name": "Alice" }
+})
+
+// Short form: name, description, handler
+s.tool("listUsers", "List all users", function(params: any): any {
+    return [{ "id": "1", "name": "Alice" }, { "id": "2", "name": "Bob" }]
+})
+
+// Minimal form: name, handler
+s.tool("ping", function(params: any): any {
+    return "pong"
+})
+
+// Test tools/list via handle()
+var listReq: any = { "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }
+var listResp: any = s.handle(listReq)
+
+check("tools/list has result",       listResp.result != null)
+check("tools/list has tools",        listResp.result.tools != null)
+check("tools/list tool count",       listResp.result.tools.length == 3)
+
+// Find getUser tool
+var getUserTool: any = null
+var ti: int = 0
+while (ti < listResp.result.tools.length) {
+    if (listResp.result.tools[ti].name == "getUser") {
+        getUserTool = listResp.result.tools[ti]
+    }
+    ti = ti + 1
+}
+
+check("getUser tool found",          getUserTool != null)
+check("getUser description",         getUserTool.description == "Get a user by ID")
+check("getUser has inputSchema",     getUserTool.inputSchema != null)
+check("getUser schema type",         getUserTool.inputSchema.type == "object")
+check("getUser schema has userId",   getUserTool.inputSchema.properties.userId != null)
+check("getUser userId type",         getUserTool.inputSchema.properties.userId.type == "string")
+check("getUser required",            getUserTool.inputSchema.required.length == 1)
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 5. Tool execution — tools/call
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+println("\n── Tool execution ──")
+
+// Call getUser
+var callReq: any = {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "method": "tools/call",
+    "params": { "name": "getUser", "arguments": { "userId": "42" } },
+}
+var callResp: any = s.handle(callReq)
+
+check("tools/call has result",     callResp.result != null)
+check("tools/call has content",    callResp.result.content != null)
+check("tools/call content length", callResp.result.content.length == 1)
+check("tools/call content type",   callResp.result.content[0].type == "text")
+
+var callData: any = json.parse(callResp.result.content[0].text)
+check("tools/call data id",        callData.id == "42")
+check("tools/call data name",      callData.name == "Alice")
+
+// Call ping (returns string)
+var pingReq: any = {
+    "jsonrpc": "2.0",
+    "id": 3,
+    "method": "tools/call",
+    "params": { "name": "ping", "arguments": {} },
+}
+var pingResp: any = s.handle(pingReq)
+check("ping returns text",         pingResp.result.content[0].text == "pong")
+
+// Call unknown tool
+var unknownReq: any = {
+    "jsonrpc": "2.0",
+    "id": 4,
+    "method": "tools/call",
+    "params": { "name": "doesNotExist", "arguments": {} },
+}
+var unknownResp: any = s.handle(unknownReq)
+check("unknown tool returns error",  unknownResp.error != null)
+check("unknown tool error code",     unknownResp.error.code == -32602)
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 6. Tool error handling
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+println("\n── Tool error handling ──")
+
+var errServer: any = new McpServer("err-test")
+errServer.tool("failTool", "Always fails", function(params: any): any {
+    throw "something went wrong"
+    return null
+})
+
+var errReq: any = {
+    "jsonrpc": "2.0",
+    "id": 5,
+    "method": "tools/call",
+    "params": { "name": "failTool", "arguments": {} },
+}
+var errResp: any = errServer.handle(errReq)
+check("error tool has result",     errResp.result != null)
+check("error tool isError",        errResp.result.isError == true)
+check("error tool has content",    errResp.result.content[0].type == "text")
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 7. Resource registration & resources/list
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+println("\n── Resource registration ──")
+
+var rs: any = new McpServer("resource-test")
+
+rs.resource("config://app", "App Config", "The application configuration",
+    function(): any { return { "debug": false, "port": 3000 } })
+
+rs.resource("schema://db", "DB Schema",
+    function(): any { return "CREATE TABLE users (id INT, name TEXT)" })
+
+var rListReq: any = { "jsonrpc": "2.0", "id": 10, "method": "resources/list", "params": {} }
+var rListResp: any = rs.handle(rListReq)
+
+check("resources/list has result",       rListResp.result != null)
+check("resources/list count",            rListResp.result.resources.length == 2)
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 8. Resource reading — resources/read
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+println("\n── Resource reading ──")
+
+var rReadReq: any = {
+    "jsonrpc": "2.0",
+    "id": 11,
+    "method": "resources/read",
+    "params": { "uri": "schema://db" },
+}
+var rReadResp: any = rs.handle(rReadReq)
+
+check("resources/read has result",     rReadResp.result != null)
+check("resources/read has contents",   rReadResp.result.contents != null)
+check("resources/read content uri",    rReadResp.result.contents[0].uri == "schema://db")
+check("resources/read content text",   rReadResp.result.contents[0].text == "CREATE TABLE users (id INT, name TEXT)")
+
+var rReadJsonReq: any = {
+    "jsonrpc": "2.0",
+    "id": 12,
+    "method": "resources/read",
+    "params": { "uri": "config://app" },
+}
+var rReadJsonResp: any = rs.handle(rReadJsonReq)
+check("resources/read json mimeType",  rReadJsonResp.result.contents[0].mimeType == "application/json")
+
+// Unknown resource
+var rUnknownReq: any = {
+    "jsonrpc": "2.0",
+    "id": 13,
+    "method": "resources/read",
+    "params": { "uri": "nope://nothing" },
+}
+var rUnknownResp: any = rs.handle(rUnknownReq)
+check("unknown resource error",        rUnknownResp.error != null)
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 9. Resource templates
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+println("\n── Resource templates ──")
+
+var ts: any = new McpServer("template-test")
+
+ts.resourceTemplate("users://{userId}/profile", "User Profile", "A user's profile",
+    function(params: any): any {
+        return { "userId": params["userId"], "name": "User " + params["userId"] }
+    })
+
+// List templates
+var tListReq: any = { "jsonrpc": "2.0", "id": 20, "method": "resources/templates/list", "params": {} }
+var tListResp: any = ts.handle(tListReq)
+check("templates/list count",          tListResp.result.resourceTemplates.length == 1)
+check("templates/list uriTemplate",    tListResp.result.resourceTemplates[0].uriTemplate == "users://{userId}/profile")
+
+// Read via template
+var tReadReq: any = {
+    "jsonrpc": "2.0",
+    "id": 21,
+    "method": "resources/read",
+    "params": { "uri": "users://42/profile" },
+}
+var tReadResp: any = ts.handle(tReadReq)
+check("template read has result",      tReadResp.result != null)
+var tReadData: any = json.parse(tReadResp.result.contents[0].text)
+check("template extracted userId",     tReadData.userId == "42")
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 10. Prompt registration & prompts/list
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+println("\n── Prompt registration ──")
+
+var ps2: any = new McpServer("prompt-test")
+
+ps2.prompt("summarize", "Summarize data", [
+    { "name": "topic", "description": "The topic to summarize", "required": true },
+], function(params: any): any {
+    return "Please summarize the following topic: " + params["topic"]
+})
+
+ps2.prompt("greet", function(params: any): any {
+    return {
+        "messages": [
+            { "role": "assistant", "content": { "type": "text", "text": "Hello! How can I help?" } },
+        ],
+    }
+})
+
+var pListReq: any = { "jsonrpc": "2.0", "id": 30, "method": "prompts/list", "params": {} }
+var pListResp: any = ps2.handle(pListReq)
+check("prompts/list count",           pListResp.result.prompts.length == 2)
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 11. Prompt execution — prompts/get
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+println("\n── Prompt execution ──")
+
+// String return → auto-wrapped
+var pGetReq: any = {
+    "jsonrpc": "2.0",
+    "id": 31,
+    "method": "prompts/get",
+    "params": { "name": "summarize", "arguments": { "topic": "AI safety" } },
+}
+var pGetResp: any = ps2.handle(pGetReq)
+check("prompts/get has messages",      pGetResp.result.messages != null)
+check("prompts/get message role",      pGetResp.result.messages[0].role == "user")
+check("prompts/get message text",      pGetResp.result.messages[0].content.text == "Please summarize the following topic: AI safety")
+
+// Message object return → pass-through
+var pGetReq2: any = {
+    "jsonrpc": "2.0",
+    "id": 32,
+    "method": "prompts/get",
+    "params": { "name": "greet", "arguments": {} },
+}
+var pGetResp2: any = ps2.handle(pGetReq2)
+check("prompts/get passthrough role",  pGetResp2.result.messages[0].role == "assistant")
+
+// Unknown prompt
+var pUnknownReq: any = {
+    "jsonrpc": "2.0",
+    "id": 33,
+    "method": "prompts/get",
+    "params": { "name": "unknown", "arguments": {} },
+}
+var pUnknownResp: any = ps2.handle(pUnknownReq)
+check("unknown prompt error",          pUnknownResp.error != null)
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 12. Initialize handshake
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+println("\n── Initialize handshake ──")
+
+var initServer: any = new McpServer("init-test")
+initServer.tool("aTool", function(params: any): any { return "ok" })
+initServer.resource("test://data", "Data", function(): any { return "data" })
+initServer.prompt("aPrompt", function(params: any): any { return "hi" })
+
+var initReq: any = {
+    "jsonrpc": "2.0",
+    "id": 40,
+    "method": "initialize",
+    "params": {
+        "protocolVersion": "2025-03-26",
+        "capabilities": {},
+        "clientInfo": { "name": "test-client", "version": "1.0" },
+    },
+}
+var initResp: any = initServer.handle(initReq)
+
+check("initialize has result",            initResp.result != null)
+check("initialize protocolVersion",        initResp.result.protocolVersion == "2025-03-26")
+check("initialize serverInfo name",        initResp.result.serverInfo.name == "init-test")
+check("initialize serverInfo version",     initResp.result.serverInfo.version == "1.0.0")
+check("initialize has tools capability",   initResp.result.capabilities.tools != null)
+check("initialize has resources cap",      initResp.result.capabilities.resources != null)
+check("initialize has prompts cap",        initResp.result.capabilities.prompts != null)
+check("initialize has sessionId",          initResp._sessionId != null)
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 13. Notifications (no response)
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+println("\n── Notifications ──")
+
+var notifReq: any = { "jsonrpc": "2.0", "method": "notifications/initialized" }
+var notifResp: any = s.handle(notifReq)
+check("notification returns null",  notifResp == null)
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 14. Ping
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+println("\n── Ping ──")
+
+var pingJsonReq: any = { "jsonrpc": "2.0", "id": 50, "method": "ping" }
+var pingJsonResp: any = s.handle(pingJsonReq)
+check("ping returns result",     pingJsonResp.result != null)
+check("ping id matches",         pingJsonResp.id == 50)
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 15. Unknown method
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+println("\n── Unknown method ──")
+
+var unkMethodReq: any = { "jsonrpc": "2.0", "id": 60, "method": "foo/bar", "params": {} }
+var unkMethodResp: any = s.handle(unkMethodReq)
+check("unknown method error",    unkMethodResp.error != null)
+check("unknown method code",     unkMethodResp.error.code == -32601)
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 16. Invalid request
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+println("\n── Invalid request ──")
+
+var invalidResp: any = s.handle("not a map")
+check("invalid request error",   invalidResp.error != null)
+check("invalid request code",    invalidResp.error.code == -32600)
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 17. Content wrapping
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+println("\n── Content wrapping ──")
+
+var csrv: any = new McpServer("content-test")
+
+// String result
+csrv.tool("str", function(params: any): any { return "hello" })
+var csReq1: any = { "jsonrpc": "2.0", "id": 70, "method": "tools/call", "params": { "name": "str", "arguments": {} } }
+var csResp1: any = csrv.handle(csReq1)
+check("string content text",     csResp1.result.content[0].text == "hello")
+check("string content type",     csResp1.result.content[0].type == "text")
+
+// Map result → JSON
+csrv.tool("obj", function(params: any): any { return { "key": "val" } })
+var csReq2: any = { "jsonrpc": "2.0", "id": 71, "method": "tools/call", "params": { "name": "obj", "arguments": {} } }
+var csResp2: any = csrv.handle(csReq2)
+var csParsed: any = json.parse(csResp2.result.content[0].text)
+check("map content json key",    csParsed.key == "val")
+
+// Null result
+csrv.tool("nil", function(params: any): any { return null })
+var csReq3: any = { "jsonrpc": "2.0", "id": 72, "method": "tools/call", "params": { "name": "nil", "arguments": {} } }
+var csResp3: any = csrv.handle(csReq3)
+check("null content text",       csResp3.result.content[0].text == "")
+
+// Pre-formatted content passthrough
+csrv.tool("pre", function(params: any): any {
+    var content: any = []
+    content.push({ "type": "text", "text": "preformatted" })
+    return content
+})
+var csReq4: any = { "jsonrpc": "2.0", "id": 73, "method": "tools/call", "params": { "name": "pre", "arguments": {} } }
+var csResp4: any = csrv.handle(csReq4)
+check("preformatted passthrough", csResp4.result.content[0].text == "preformatted")
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 18. Method chaining
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+println("\n── Method chaining ──")
+
+var chained: any = new McpServer("chain-test")
+    .tool("a", function(p: any): any { return "a" })
+    .tool("b", function(p: any): any { return "b" })
+    .resource("r://1", "R", function(): any { return "r" })
+    .prompt("p", function(p: any): any { return "p" })
+
+var chainListReq: any = { "jsonrpc": "2.0", "id": 80, "method": "tools/list", "params": {} }
+var chainListResp: any = chained.handle(chainListReq)
+check("chained tools count",     chainListResp.result.tools.length == 2)
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 19. Capabilities reflect registrations
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+println("\n── Capabilities ──")
+
+// Server with only tools — no resources or prompts capabilities
+var toolOnly: any = new McpServer("tool-only")
+toolOnly.tool("t", function(p: any): any { return "ok" })
+
+var toInitReq: any = {
+    "jsonrpc": "2.0",
+    "id": 90,
+    "method": "initialize",
+    "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {} },
+}
+var toInitResp: any = toolOnly.handle(toInitReq)
+check("tool-only has tools cap",      toInitResp.result.capabilities.tools != null)
+check("tool-only no resources cap",   toInitResp.result.capabilities.resources == null)
+check("tool-only no prompts cap",     toInitResp.result.capabilities.prompts == null)
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// Results
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+var elapsed: int = test.now() - start
+test.report(passed, failed, failures, elapsed)

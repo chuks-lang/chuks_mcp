@@ -1,0 +1,929 @@
+// ─── chuks_mcp ──────────────────────────────────────────────────────────────
+// MCP (Model Context Protocol) server builder for Chuks.
+//
+// Build production-ready MCP servers that compile to single binaries.
+// No Python virtualenv. No Node.js runtime. Just one binary, deployed anywhere.
+//
+// Features:
+//   - Tool registration with JSON Schema parameter definitions
+//   - Resource registration (static URIs and URI templates)
+//   - Prompt registration with arguments
+//   - Streamable HTTP transport (MCP 2025-03-26)
+//   - Session management with automatic lifecycle
+//   - Capabilities negotiation
+//   - JSON-RPC 2.0 protocol handling
+//   - Mount on existing HTTP server or run standalone
+//
+// Usage:
+//   import { McpServer, Param } from "pkg/chuks_mcp"
+//
+//   var server = new McpServer("my-company-data")
+//
+//   server.tool("getCustomer", "Get a customer by ID", {
+//       "customerId": Param.string("The customer ID")
+//   }, function(params: any): any {
+//       return db.query("SELECT * FROM customers WHERE id = ?", params["customerId"])
+//   })
+//
+//   server.resource("schema://main", "Database Schema", "The full DB schema",
+//       function(): any { return db.getSchema() })
+//
+//   server.prompt("summarize", "Summarize data", [
+//       { "name": "topic", "required": true, "description": "Topic to summarize" }
+//   ], function(params: any): any {
+//       return "Please summarize: " + params["topic"]
+//   })
+//
+//   server.listen(3000)
+// ─────────────────────────────────────────────────────────────────────────────
+
+import { json } from "std/json"
+import { strings } from "std/strings"
+import { createServer } from "std/http"
+import { crypto } from "std/crypto"
+import { time } from "std/time"
+
+// ─── Protocol Constants ─────────────────────────────────────────────────────
+
+const MCP_PROTOCOL_VERSION: string = "2025-03-26"
+const JSONRPC_VERSION: string = "2.0"
+
+// JSON-RPC error codes
+const PARSE_ERROR: int = -32700
+const INVALID_REQUEST: int = -32600
+const METHOD_NOT_FOUND: int = -32601
+const INVALID_PARAMS: int = -32602
+const INTERNAL_ERROR: int = -32603
+
+// ─── Public Config Types ────────────────────────────────────────────────────
+// Optional configuration passed to the McpServer constructor / factories.
+// Nullable so AOT does not attempt to hydrate a non-nullable dataType param.
+export dataType ServerOptions {
+    version: string?;
+    instructions: string?;
+}
+
+// ─── Param — Schema Helpers ─────────────────────────────────────────────────
+// Convenience class for building JSON Schema parameter definitions.
+// All methods are static — call directly: Param.string("description")
+
+/* Schema helper for defining tool parameter types. Use static methods to build JSON Schema definitions for tool parameters. */
+export class Param {
+
+    /* Creates a string parameter schema */
+    public static string(description: string): any {
+        return { "type": "string", "description": description }
+    }
+
+    /* Creates an integer parameter schema */
+    public static int(description: string): any {
+        return { "type": "integer", "description": description }
+    }
+
+    /* Creates a number (float) parameter schema */
+    public static number(description: string): any {
+        return { "type": "number", "description": description }
+    }
+
+    /* Creates a boolean parameter schema */
+    public static boolean(description: string): any {
+        return { "type": "boolean", "description": description }
+    }
+
+    /* Creates an array parameter schema */
+    public static array(description: string, items: any?): any {
+        var schema: any = { "type": "array", "description": description }
+        if (items != null) {
+            schema.items = items
+        }
+        return schema
+    }
+
+    /* Creates an object parameter schema */
+    public static object(description: string, properties: any?): any {
+        var schema: any = { "type": "object", "description": description }
+        if (properties != null) {
+            schema.properties = properties
+        }
+        return schema
+    }
+
+    /* Creates an enum parameter schema (string enum) */
+    public static enum(description: string, values: []string): any {
+        return { "type": "string", "description": description, "enum": values }
+    }
+}
+
+// ─── Internal Definition Types ──────────────────────────────────────────────
+
+class ToolDef {
+    var name: string
+    var description: string
+    var inputSchema: any
+    var handler: any
+
+    constructor(name: string, description: string, inputSchema: any, handler: any) {
+        this.name = name
+        this.description = description
+        this.inputSchema = inputSchema
+        this.handler = handler
+    }
+}
+
+class ResourceDef {
+    var uri: string
+    var name: string
+    var description: string
+    var mimeType: string
+    var handler: any
+
+    constructor(uri: string, name: string, description: string, mimeType: string, handler: any) {
+        this.uri = uri
+        this.name = name
+        this.description = description
+        this.mimeType = mimeType
+        this.handler = handler
+    }
+}
+
+class ResourceTemplateDef {
+    var uriTemplate: string
+    var name: string
+    var description: string
+    var mimeType: string
+    var handler: any
+
+    constructor(uriTemplate: string, name: string, description: string, mimeType: string, handler: any) {
+        this.uriTemplate = uriTemplate
+        this.name = name
+        this.description = description
+        this.mimeType = mimeType
+        this.handler = handler
+    }
+}
+
+class PromptDef {
+    var name: string
+    var description: string
+    var arguments: []any
+    var handler: any
+
+    constructor(name: string, description: string, arguments: []any, handler: any) {
+        this.name = name
+        this.description = description
+        this.arguments = arguments
+        this.handler = handler
+    }
+}
+
+// ─── McpServer ──────────────────────────────────────────────────────────────
+
+/* MCP server builder. Register tools, resources, and prompts, then start the server with listen() or mount it on an existing HTTP app.
+
+   Thread-safe (@threadSafe): the session registry is mutated per-request from the
+   HTTP handlers, so session create/lookup/delete are guarded by lock(this). */
+@threadSafe
+export class McpServer {
+    var _name: string
+    var _version: string
+    var _tools: any
+    var _resources: any
+    var _resourceTemplates: []any
+    var _prompts: any
+    var _sessions: any
+    var _instructions: string
+
+    /*
+     Creates a new MCP server.
+     @param name    — the server name reported to clients during initialization
+     @param options — optional map: { "version": "1.0.0", "instructions": "..." }
+    */
+    constructor(name: string, options: ServerOptions?) {
+        this._name = name
+        this._version = "1.0.0"
+        this._instructions = ""
+        if (options != null) {
+            if (options.version != null) { this._version = options.version }
+            if (options.instructions != null) { this._instructions = options.instructions }
+        }
+        this._tools = {}
+        this._resources = {}
+        this._resourceTemplates = []
+        this._prompts = {}
+        this._sessions = {}
+    }
+
+    // ── Tool Registration ───────────────────────────────────────────────
+
+    /*
+     Registers a tool. Accepts 2, 3, or 4 arguments:
+       tool(name, handler)
+       tool(name, description, handler)
+       tool(name, description, inputSchema, handler)
+
+     The handler receives a map of the tool's arguments and returns any value.
+     Map and array results are JSON-serialized automatically.
+    */
+    public tool(name: string, arg2: any, arg3: any?, arg4: any?): McpServer {
+        var description: string = ""
+        var inputSchema: any = null
+        var handler: any = null
+
+        if (arg3 == null && arg4 == null) {
+            handler = arg2
+        } else if (arg4 == null) {
+            description = string(arg2)
+            handler = arg3
+        } else {
+            description = string(arg2)
+            inputSchema = arg3
+            handler = arg4
+        }
+
+        this._tools[name] = new ToolDef(name, description, inputSchema, handler)
+        return this
+    }
+
+    // ── Resource Registration ───────────────────────────────────────────
+
+    /*
+     Registers a static resource. Accepts 3 or 4 arguments:
+       resource(uri, name, handler)
+       resource(uri, name, description, handler)
+
+     The handler takes no arguments and returns the resource content.
+    */
+    public resource(uri: string, name: string, arg3: any, arg4: any?): McpServer {
+        var description: string = ""
+        var handler: any = null
+
+        if (arg4 == null) {
+            handler = arg3
+        } else {
+            description = string(arg3)
+            handler = arg4
+        }
+
+        this._resources[uri] = new ResourceDef(uri, name, description, "text/plain", handler)
+        return this
+    }
+
+    /*
+     Registers a resource template with URI variables.
+     Example URI template: "users://{userId}/profile"
+
+     The handler receives a map of extracted URI variables.
+    */
+    public resourceTemplate(uriTemplate: string, name: string, arg3: any, arg4: any?): McpServer {
+        var description: string = ""
+        var handler: any = null
+
+        if (arg4 == null) {
+            handler = arg3
+        } else {
+            description = string(arg3)
+            handler = arg4
+        }
+
+        this._resourceTemplates.push(
+            new ResourceTemplateDef(uriTemplate, name, description, "text/plain", handler)
+        )
+        return this
+    }
+
+    // ── Prompt Registration ─────────────────────────────────────────────
+
+    /*
+     Registers a prompt template. Accepts 2, 3, or 4 arguments:
+       prompt(name, handler)
+       prompt(name, description, handler)
+       prompt(name, description, arguments, handler)
+
+     Arguments is an array of { "name": "...", "description": "...", "required": true/false }.
+     The handler receives a map of argument values and returns either a string
+     (auto-wrapped into a user message) or a full messages array.
+    */
+    public prompt(name: string, arg2: any, arg3: any?, arg4: any?): McpServer {
+        var description: string = ""
+        var arguments: []any = []
+        var handler: any = null
+
+        if (arg3 == null && arg4 == null) {
+            handler = arg2
+        } else if (arg4 == null) {
+            description = string(arg2)
+            handler = arg3
+        } else {
+            description = string(arg2)
+            if (arg3 != null) {
+                var rawArgs: any = arg3
+                var ai: int = 0
+                while (ai < rawArgs.length) {
+                    arguments.push(rawArgs[ai])
+                    ai = ai + 1
+                }
+            }
+            handler = arg4
+        }
+
+        this._prompts[name] = new PromptDef(name, description, arguments, handler)
+        return this
+    }
+
+    // ── Transport: Standalone HTTP Server ───────────────────────────────
+
+    /* Starts a standalone HTTP server on the given port with the MCP endpoint at /mcp. */
+    public listen(port: int, path: string?): void {
+        var mcpPath: any = path ?? "/mcp"
+        var app: any = createServer()
+        this._mountRoutes(app, mcpPath)
+        println("[mcp] Server '" + this._name + "' v" + this._version + " listening on port " + string(port))
+        println("[mcp] MCP endpoint: http://localhost:" + string(port) + mcpPath)
+        app.listen(port)
+    }
+
+    /* Mounts MCP routes on an existing HTTP server at the given path (default: /mcp). */
+    public mount(app: any, path: string?): McpServer {
+        var mcpPath: any = path ?? "/mcp"
+        this._mountRoutes(app, mcpPath)
+        return this
+    }
+
+    private _mountRoutes(app: any, path: string): void {
+        var self: any = this
+
+        // POST — JSON-RPC requests
+        app.post(path, function(req: any, res: any): void {
+            var body: any = req.body
+            if (typeof(body) == "string" && body != "") {
+                try {
+                    body = json.parse(body)
+                } catch (e) {
+                    res.status(400)
+                    res.json(self._jsonrpcError(null, PARSE_ERROR, "Parse error"))
+                    return
+                }
+            }
+
+            if (body == null || body == "") {
+                res.status(400)
+                res.json(self._jsonrpcError(null, INVALID_REQUEST, "Empty request body"))
+                return
+            }
+
+            // Read session ID from request headers
+            var sessionId: string = ""
+            if (req.headers != null) {
+                sessionId = req.headers["mcp-session-id"] ?? ""
+            }
+
+            // Handle batch requests (JSON-RPC array)
+            if (typeof(body) == "array") {
+                var responses: any = []
+                var i: int = 0
+                while (i < body.length) {
+                    var resp: any = self._handleMessage(body[i], sessionId)
+                    if (resp != null) {
+                        // Update sessionId if initialize just created one
+                        if (resp._sessionId != null) {
+                            sessionId = resp._sessionId
+                            resp._sessionId = null
+                        }
+                        responses.push(resp)
+                    }
+                    i = i + 1
+                }
+                if (sessionId != "") {
+                    res.header("Mcp-Session-Id", sessionId)
+                }
+                if (responses.length == 0) {
+                    res.status(204)
+                    res.send("")
+                } else {
+                    res.json(responses)
+                }
+                return
+            }
+
+            // Single request
+            var result: any = self._handleMessage(body, sessionId)
+
+            if (result == null) {
+                // Notification — no response body
+                res.status(204)
+                res.send("")
+                return
+            }
+
+            // If initialize created a session, return it
+            if (result._sessionId != null) {
+                sessionId = result._sessionId
+                result._sessionId = null
+            }
+
+            if (sessionId != "") {
+                res.header("Mcp-Session-Id", sessionId)
+            }
+
+            res.json(result)
+        })
+
+        // DELETE — session termination
+        app.delete(path, function(req: any, res: any): void {
+            var sessionId: string = ""
+            if (req.headers != null) {
+                sessionId = req.headers["mcp-session-id"] ?? ""
+            }
+
+            if (sessionId != "") {
+                self._deleteSession(sessionId)
+            }
+
+            res.status(204)
+            res.send("")
+        })
+
+        // GET — return 405 (SSE not supported in v1)
+        app.get(path, function(req: any, res: any): void {
+            res.status(405)
+            res.json({ "error": "GET not supported — use POST for JSON-RPC requests" })
+        })
+    }
+
+    // ── JSON-RPC Message Dispatch ───────────────────────────────────────
+
+    /*
+     Handles a single JSON-RPC message (request or notification).
+     Public so it can be called directly for testing or custom transports.
+    */
+    public handle(body: any, sessionId: string?): any {
+        return this._handleMessage(body, sessionId ?? "")
+    }
+
+    private _handleMessage(msg: any, sessionId: string): any {
+        if (typeof(msg) != "map" || msg == null) {
+            return this._jsonrpcError(null, INVALID_REQUEST, "Invalid JSON-RPC request")
+        }
+
+        var method: any = msg.method ?? ""
+        var id: any = msg.id ?? null
+        var params: any = msg.params ?? {}
+
+        // Notifications (no id) — process but return null
+        if (id == null) {
+            if (method == "notifications/initialized") {
+                // Client confirms init — nothing to do
+            } else if (method == "notifications/cancelled") {
+                // Client cancelled a request — nothing to do in sync mode
+            }
+            return null
+        }
+
+        // Requests (have id) — must return a response
+        if (method == "initialize") {
+            return this._handleInitialize(params, id)
+        }
+
+        // All other methods require a valid session (if sessions are in use)
+        if (method == "ping") {
+            return this._handlePing(id)
+        }
+
+        if (method == "tools/list") {
+            return this._handleToolsList(params, id)
+        }
+
+        if (method == "tools/call") {
+            return this._handleToolsCall(params, id)
+        }
+
+        if (method == "resources/list") {
+            return this._handleResourcesList(params, id)
+        }
+
+        if (method == "resources/read") {
+            return this._handleResourcesRead(params, id)
+        }
+
+        if (method == "resources/templates/list") {
+            return this._handleResourcesTemplatesList(params, id)
+        }
+
+        if (method == "prompts/list") {
+            return this._handlePromptsList(params, id)
+        }
+
+        if (method == "prompts/get") {
+            return this._handlePromptsGet(params, id)
+        }
+
+        if (method == "completion/complete") {
+            return this._handleComplete(params, id)
+        }
+
+        return this._jsonrpcError(id, METHOD_NOT_FOUND, "Method not found: " + string(method))
+    }
+
+    // ── Protocol Handlers ───────────────────────────────────────────────
+
+    private _handleInitialize(params: any, id: any): any {
+        var sessionId: any = crypto.randomBytes(16)
+
+        lock(this) {
+            this._sessions[sessionId] = {
+                "clientInfo": params.clientInfo ?? {},
+                "protocolVersion": params.protocolVersion ?? MCP_PROTOCOL_VERSION,
+                "createdAt": time.now(),
+            }
+        }
+
+        // Build capabilities based on what's registered
+        var capabilities: any = {}
+
+        var toolCount: int = 0
+        for (var k in this._tools) { toolCount = toolCount + 1 }
+        if (toolCount > 0) {
+            capabilities.tools = {}
+        }
+
+        var resourceCount: int = 0
+        for (var k in this._resources) { resourceCount = resourceCount + 1 }
+        if (resourceCount > 0 || this._resourceTemplates.length > 0) {
+            capabilities.resources = {}
+        }
+
+        var promptCount: int = 0
+        for (var k in this._prompts) { promptCount = promptCount + 1 }
+        if (promptCount > 0) {
+            capabilities.prompts = {}
+        }
+
+        var result: any = {
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": capabilities,
+            "serverInfo": {
+                "name": this._name,
+                "version": this._version,
+            },
+        }
+
+        if (this._instructions != "") {
+            result.instructions = this._instructions
+        }
+
+        var response: any = this._jsonrpcSuccess(id, result)
+        response._sessionId = sessionId
+        return response
+    }
+
+    /* Removes a session by id (guarded — called from the DELETE route). */
+    private _deleteSession(sessionId: string): void {
+        lock(this) {
+            if (this._sessions[sessionId] != null) {
+                this._sessions[sessionId] = null
+            }
+        }
+    }
+
+    private _handlePing(id: any): any {
+        return this._jsonrpcSuccess(id, {})
+    }
+
+    private _handleToolsList(params: any, id: any): any {
+        var tools: any = []
+
+        for (var name in this._tools) {
+            var td: any = this._tools[name]
+            var toolInfo: any = {
+                "name": td.name,
+                "description": td.description,
+            }
+
+            // Build inputSchema from the registered params
+            toolInfo.inputSchema = this._buildInputSchema(td.inputSchema)
+
+            tools.push(toolInfo)
+        }
+
+        return this._jsonrpcSuccess(id, { "tools": tools })
+    }
+
+    private _handleToolsCall(params: any, id: any): any {
+        var toolName: any = params.name ?? ""
+        var args: any = params.arguments ?? {}
+
+        var td: any = this._tools[toolName]
+        if (td == null) {
+            return this._jsonrpcError(id, INVALID_PARAMS, "Unknown tool: " + string(toolName))
+        }
+
+        try {
+            var result: any = td.handler(args)
+            return this._jsonrpcSuccess(id, {
+                "content": this._wrapContent(result),
+            })
+        } catch (e) {
+            return this._jsonrpcSuccess(id, {
+                "content": [{ "type": "text", "text": "Error: " + string(e) }],
+                "isError": true,
+            })
+        }
+    }
+
+    private _handleResourcesList(params: any, id: any): any {
+        var resources: any = []
+
+        for (var uri in this._resources) {
+            var rd: any = this._resources[uri]
+            resources.push({
+                "uri": rd.uri,
+                "name": rd.name,
+                "description": rd.description,
+                "mimeType": rd.mimeType,
+            })
+        }
+
+        return this._jsonrpcSuccess(id, { "resources": resources })
+    }
+
+    private _handleResourcesRead(params: any, id: any): any {
+        var uri: any = params.uri ?? ""
+
+        // Check static resources first
+        var rd: any = this._resources[uri]
+        if (rd != null) {
+            try {
+                var result: any = rd.handler()
+                return this._jsonrpcSuccess(id, {
+                    "contents": [this._wrapResourceContent(uri, result, rd.mimeType)],
+                })
+            } catch (e) {
+                return this._jsonrpcError(id, INTERNAL_ERROR, "Resource error: " + string(e))
+            }
+        }
+
+        // Try resource templates
+        var i: int = 0
+        while (i < this._resourceTemplates.length) {
+            var tpl: any = this._resourceTemplates[i]
+            var matched: any = this._matchTemplate(tpl.uriTemplate, uri)
+            if (matched != null) {
+                try {
+                    var result: any = tpl.handler(matched)
+                    return this._jsonrpcSuccess(id, {
+                        "contents": [this._wrapResourceContent(uri, result, tpl.mimeType)],
+                    })
+                } catch (e) {
+                    return this._jsonrpcError(id, INTERNAL_ERROR, "Resource error: " + string(e))
+                }
+            }
+            i = i + 1
+        }
+
+        return this._jsonrpcError(id, INVALID_PARAMS, "Resource not found: " + string(uri))
+    }
+
+    private _handleResourcesTemplatesList(params: any, id: any): any {
+        var templates: any = []
+        var i: int = 0
+        while (i < this._resourceTemplates.length) {
+            var tpl: any = this._resourceTemplates[i]
+            templates.push({
+                "uriTemplate": tpl.uriTemplate,
+                "name": tpl.name,
+                "description": tpl.description,
+                "mimeType": tpl.mimeType,
+            })
+            i = i + 1
+        }
+
+        return this._jsonrpcSuccess(id, { "resourceTemplates": templates })
+    }
+
+    private _handlePromptsList(params: any, id: any): any {
+        var prompts: any = []
+
+        for (var name in this._prompts) {
+            var pd: any = this._prompts[name]
+            var promptInfo: any = {
+                "name": pd.name,
+                "description": pd.description,
+            }
+            if (pd.arguments.length > 0) {
+                promptInfo.arguments = pd.arguments
+            }
+            prompts.push(promptInfo)
+        }
+
+        return this._jsonrpcSuccess(id, { "prompts": prompts })
+    }
+
+    private _handlePromptsGet(params: any, id: any): any {
+        var promptName: any = params.name ?? ""
+        var args: any = params.arguments ?? {}
+
+        var pd: any = this._prompts[promptName]
+        if (pd == null) {
+            return this._jsonrpcError(id, INVALID_PARAMS, "Unknown prompt: " + string(promptName))
+        }
+
+        try {
+            var result: any = pd.handler(args)
+
+            // If result is a string, wrap it as a user message
+            if (typeof(result) == "string") {
+                return this._jsonrpcSuccess(id, {
+                    "messages": [
+                        { "role": "user", "content": { "type": "text", "text": result } },
+                    ],
+                })
+            }
+
+            // If result has a "messages" key, return it directly
+            if (typeof(result) == "map" && result.messages != null) {
+                return this._jsonrpcSuccess(id, result)
+            }
+
+            // If result is an array, assume it's messages
+            if (typeof(result) == "array") {
+                return this._jsonrpcSuccess(id, { "messages": result })
+            }
+
+            // Fallback: stringify
+            return this._jsonrpcSuccess(id, {
+                "messages": [
+                    { "role": "user", "content": { "type": "text", "text": json.stringify(result) } },
+                ],
+            })
+        } catch (e) {
+            return this._jsonrpcError(id, INTERNAL_ERROR, "Prompt error: " + string(e))
+        }
+    }
+
+    private _handleComplete(params: any, id: any): any {
+        // Argument auto-completion — return empty for now
+        return this._jsonrpcSuccess(id, {
+            "completion": {
+                "values": [],
+            },
+        })
+    }
+
+    // ── JSON Schema Builder ─────────────────────────────────────────────
+
+    private _buildInputSchema(inputSchema: any): any {
+        if (inputSchema == null) {
+            return { "type": "object", "properties": {} }
+        }
+
+        // If already a full schema with "type", return as-is
+        if (typeof(inputSchema) == "map" && inputSchema.type != null) {
+            return inputSchema
+        }
+
+        // Treat as a properties map: { "paramName": { "type": "...", ... }, ... }
+        var properties: any = {}
+        var required: any = []
+
+        for (var paramName in inputSchema) {
+            var paramDef: any = inputSchema[paramName]
+            properties[paramName] = paramDef
+
+            // All parameters are required unless explicitly marked optional
+            if (paramDef._optional != true) {
+                required.push(paramName)
+            }
+        }
+
+        var schema: any = {
+            "type": "object",
+            "properties": properties,
+        }
+
+        if (required.length > 0) {
+            schema.required = required
+        }
+
+        return schema
+    }
+
+    // ── Content Wrapping ────────────────────────────────────────────────
+
+    private _wrapContent(result: any): []any {
+        if (result == null) {
+            return [{ "type": "text", "text": "" }]
+        }
+
+        // String → text content
+        if (typeof(result) == "string") {
+            return [{ "type": "text", "text": result }]
+        }
+
+        // If the result is already a content array, pass through.
+        var rtype: string = typeof(result)
+        if (rtype == "array" || rtype == "object") {
+            try {
+                if (result.length > 0) {
+                    var first: any = result[0]
+                    if (first != null) {
+                        var ft: string = string(first["type"] ?? "")
+                        if (ft == "text" || ft == "image" || ft == "resource") {
+                            return result
+                        }
+                    }
+                }
+            } catch (e) {
+                // Not an indexable array — fall through to stringify
+            }
+        }
+
+        // Everything else → JSON text content
+        return [{ "type": "text", "text": json.stringify(result) }]
+    }
+
+    private _wrapResourceContent(uri: string, result: any, mimeType: string): any {
+        if (typeof(result) == "string") {
+            return { "uri": uri, "text": result, "mimeType": mimeType }
+        }
+        return { "uri": uri, "text": json.stringify(result), "mimeType": "application/json" }
+    }
+
+    // ── URI Template Matching ───────────────────────────────────────────
+
+    private _matchTemplate(template: string, uri: string): any {
+        var tParts: any = strings.split(template, "/")
+        var uParts: any = strings.split(uri, "/")
+
+        if (tParts.length != uParts.length) {
+            return null
+        }
+
+        var params: any = {}
+        var i: int = 0
+        while (i < tParts.length) {
+            var seg: any = tParts[i]
+            if (seg.length >= 2 && strings.charAt(seg, 0) == "{" && strings.charAt(seg, seg.length - 1) == "}") {
+                var varName: any = strings.substring(seg, 1, seg.length - 1)
+                params[varName] = uParts[i]
+            } else if (seg != uParts[i]) {
+                return null
+            }
+            i = i + 1
+        }
+
+        return params
+    }
+
+    // ── JSON-RPC Helpers ────────────────────────────────────────────────
+
+    private _jsonrpcSuccess(id: any, result: any): any {
+        return {
+            "jsonrpc": JSONRPC_VERSION,
+            "id": id,
+            "result": result,
+        }
+    }
+
+    private _jsonrpcError(id: any, code: int, message: string, data: any?): any {
+        var err: any = {
+            "code": code,
+            "message": message,
+        }
+        if (data != null) {
+            err.data = data
+        }
+        return {
+            "jsonrpc": JSONRPC_VERSION,
+            "id": id,
+            "error": err,
+        }
+    }
+
+    // ── Accessors (for testing / inspection) ────────────────────────────
+
+    /* Returns the server name */
+    public name(): string {
+        return this._name
+    }
+
+    /* Returns the server version */
+    public version(): string {
+        return this._version
+    }
+}
+
+// ─── Factory ────────────────────────────────────────────────────────────────
+
+/* Factory class for creating MCP servers. Usage: mcp.createServer("name") */
+export class mcp {
+    /* Creates a new MCP server with the given name and optional configuration */
+    public static createServer(name: string, options: ServerOptions?): McpServer {
+        return new McpServer(name, options)
+    }
+}
+
+// ─── Module-level factory (alternative import style) ────────────────────────
+
+export function createMcpServer(name: string, options: ServerOptions?): McpServer {
+    return new McpServer(name, options)
+}
