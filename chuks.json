@@ -1,11 +1,11 @@
 {
   "name": "@chuks/mcp",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "MCP (Model Context Protocol) server builder for Chuks — register tools, resources, and prompts, compile to a single binary, deploy anywhere",
   "entry": "src/index.chuks",
   "author": "Chuks Team",
   "license": "MIT",
   "keywords": ["mcp", "model-context-protocol", "ai", "tools", "server", "llm", "json-rpc", "schema"],
-  "repository": "https://github.com/chukspackages/chuks_mcp",
+  "repository": "https://github.com/chuks-lang/chuks_mcp",
   "dependencies": {}
 }
