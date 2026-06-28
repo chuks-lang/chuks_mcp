@@ -1,7 +1,7 @@
 {
   "name": "@chuks/mcp",
-  "version": "1.0.1",
-  "description": "MCP (Model Context Protocol) server builder for Chuks — register tools, resources, and prompts, compile to a single binary, deploy anywhere",
+  "version": "1.1.0",
+  "description": "MCP (Model Context Protocol) server builder for Chuks — register tools, resources, and prompts, async handlers, bulk addTools (bridge connectors/agent tools), compile to a single binary, deploy anywhere",
   "entry": "src/index.chuks",
   "author": "Chuks Team",
   "license": "MIT",

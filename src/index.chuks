@@ -244,6 +244,24 @@ export class McpServer {
         return this
     }
 
+    /*
+     Register many tools at once from a list of tool configs, each shaped as
+     { "name", "description", "params", "fn" }. This is exactly what a connector's
+     asTool() (or a list of tool.create configs) produces, so a whole set of typed
+     operations becomes MCP tools in one chainable call:
+
+         new McpServer("github").addTools(connectors.github(token).asTool())
+
+     Tools whose `fn` does I/O are async; serve them with handleAsync() (or the
+     built-in HTTP transport, which awaits handlers automatically).
+    */
+    public addTools(toolList: any): McpServer {
+        for (var t of toolList) {
+            this.tool(t.name, t.description, t.params, t.fn)
+        }
+        return this
+    }
+
     // ── Resource Registration ───────────────────────────────────────────
 
     /*
@@ -353,7 +371,7 @@ export class McpServer {
         var self: any = this
 
         // POST — JSON-RPC requests
-        app.post(path, function(req: any, res: any): void {
+        app.post(path, async function(req: any, res: any): Task<void> {
             var body: any = req.body
             if (typeof(body) == "string" && body != "") {
                 try {
@@ -382,7 +400,7 @@ export class McpServer {
                 var responses: any = []
                 var i: int = 0
                 while (i < body.length) {
-                    var resp: any = self._handleMessage(body[i], sessionId)
+                    var resp: any = await self._handleMessageAsync(body[i], sessionId)
                     if (resp != null) {
                         // Update sessionId if initialize just created one
                         if (resp._sessionId != null) {
@@ -406,7 +424,7 @@ export class McpServer {
             }
 
             // Single request
-            var result: any = self._handleMessage(body, sessionId)
+            var result: any = await self._handleMessageAsync(body, sessionId)
 
             if (result == null) {
                 // Notification — no response body
@@ -458,6 +476,30 @@ export class McpServer {
     */
     public handle(body: any, sessionId: string?): any {
         return this._handleMessage(body, sessionId ?? "")
+    }
+
+    /*
+     Async variant of handle(). Awaits tool handlers, so tools whose `fn` does
+     I/O (HTTP, db, any Task-returning op) execute correctly over MCP. Use this
+     when your tools are async; the sync handle() remains for sync-only tools and
+     existing callers. Non-tool methods reuse the sync dispatch unchanged.
+    */
+    public async handleAsync(body: any, sessionId: string?): Task<any> {
+        return await this._handleMessageAsync(body, sessionId ?? "")
+    }
+
+    private async _handleMessageAsync(msg: any, sessionId: string): Task<any> {
+        if (typeof(msg) == "map" && msg != null) {
+            var method: any = msg.method ?? ""
+            var id: any = msg.id ?? null
+            if (id != null && method == "tools/call") {
+                var params: any = msg.params ?? {}
+                return await this._handleToolsCallAsync(params, id)
+            }
+        }
+        // Everything else (initialize, ping, lists, resources, prompts,
+        // notifications, errors) is unchanged from the synchronous path.
+        return this._handleMessage(msg, sessionId)
     }
 
     private _handleMessage(msg: any, sessionId: string): any {
@@ -619,6 +661,31 @@ export class McpServer {
 
         try {
             var result: any = td.handler(args)
+            return this._jsonrpcSuccess(id, {
+                "content": this._wrapContent(result),
+            })
+        } catch (e) {
+            return this._jsonrpcSuccess(id, {
+                "content": [{ "type": "text", "text": "Error: " + string(e) }],
+                "isError": true,
+            })
+        }
+    }
+
+    // Async twin of _handleToolsCall: awaits the handler so tools whose `fn`
+    // does I/O (returns a Task) resolve to a value before serialization. `await`
+    // on a non-Task returns the value, so sync handlers work here too.
+    private async _handleToolsCallAsync(params: any, id: any): Task<any> {
+        var toolName: any = params.name ?? ""
+        var args: any = params.arguments ?? {}
+
+        var td: any = this._tools[toolName]
+        if (td == null) {
+            return this._jsonrpcError(id, INVALID_PARAMS, "Unknown tool: " + string(toolName))
+        }
+
+        try {
+            var result: any = await td.handler(args)
             return this._jsonrpcSuccess(id, {
                 "content": this._wrapContent(result),
             })
