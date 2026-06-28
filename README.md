@@ -84,6 +84,46 @@ server.tool("getUser", "Look up a user", {
 })
 ```
 
+#### Async tools
+
+Tools whose handler does I/O (HTTP, database, any `Task`-returning operation) are
+async. The built-in HTTP transport (`listen` / `mount`) awaits handlers
+automatically, so async tools work over the wire with no extra ceremony:
+
+```chuks
+server.tool("getWeather", "Current weather", { "city": Param.string("City") },
+    async function(params: any): Task<any> {
+        return await fetchWeather(params["city"])
+    })
+```
+
+If you drive the server directly (custom transport or tests), use `handleAsync`,
+which awaits handlers, instead of the synchronous `handle`:
+
+```chuks
+var response = await server.handleAsync(jsonRpcRequest)   // awaits async tools
+var response = server.handle(jsonRpcRequest)              // sync-only tools
+```
+
+#### Bulk registration with `addTools`
+
+`addTools` registers many tools at once from a list of configs shaped as
+`{ name, description, params, fn }`. That is exactly what a connector's
+`asTool()` (or a list of `tool.create` configs) produces, so a whole set of typed
+operations becomes MCP tools in one chainable call:
+
+```chuks
+import { connectors } from "pkg/@chuks/connector"
+
+// A connector's typed operations, served as an MCP server:
+new McpServer("github")
+    .addTools(connectors.github(token).asTool())
+    .listen(3000)
+```
+
+Write the operations once and use them both as in-process agent tools and as an
+MCP server for external clients.
+
 ### Resources
 
 Register static resources that clients can read:

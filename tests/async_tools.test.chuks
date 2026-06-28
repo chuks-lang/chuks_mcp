@@ -1,0 +1,69 @@
+import { test } from "std/test"
+import { McpServer } from "../src/index.chuks"
+import { strings } from "std/strings"
+
+var passed: int = 0
+var failed: int = 0
+var failures: []string = []
+
+function pass(label: string): void {
+    passed = passed + 1
+    println("  PASS: " + label)
+}
+function fail(label: string, detail: string): void {
+    failed = failed + 1
+    failures.push("FAIL: " + label + " — " + detail)
+    println("  FAIL: " + label + " — " + detail)
+}
+
+// An ASYNC tool: its fn returns a Task (stands in for HTTP / db work). This is
+// the case the synchronous path could not serve.
+async function fetchUser(args: any): Task<any> {
+    return { "id": args["id"], "name": "Ada Lovelace" }
+}
+
+function tooLcall(name: string, args: any): any {
+    return { "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } }
+}
+
+async function main(): Task<any> {
+    println("══════════════════════════════════════════")
+    println(" chuks_mcp — addTools + async handlers")
+    println("══════════════════════════════════════════")
+    var start: any = test.now()
+
+    // addTools() from an asTool()-style list (name/description/params/fn).
+    var server: McpServer = new McpServer("test")
+    var tools: []any = [
+        { "name": "fetch_user", "description": "Fetch a user", "params": { "id": { "type": "string", "description": "user id" } }, "fn": fetchUser },
+        { "name": "ping", "description": "ping", "params": {}, "fn": function(args: any): any { return "pong" } },
+    ]
+    server.addTools(tools)
+
+    var count: int = 0
+    for (var k in server._tools) { count = count + 1 }
+    if (count == 2) { pass("addTools() registered 2 tools from a tool-config list") }
+    else { fail("addTools", "count=" + string(count)) }
+
+    // handleAsync() awaits the async handler and resolves the real value.
+    var resp: any = await server.handleAsync(tooLcall("fetch_user", { "id": "u1" }))
+    var text: any = resp["result"]["content"][0]["text"]
+    if (strings.contains(string(text), "Ada Lovelace")) { pass("handleAsync() awaits an async tool -> resolved value") }
+    else { fail("handleAsync async", "got " + string(text)) }
+
+    // handleAsync() still serves sync tools (await on a non-Task returns the value).
+    var resp2: any = await server.handleAsync(tooLcall("ping", {}))
+    var text2: any = resp2["result"]["content"][0]["text"]
+    if (strings.contains(string(text2), "pong")) { pass("handleAsync() also serves sync tools") }
+    else { fail("handleAsync sync", "got " + string(text2)) }
+
+    // The sync handle() path does NOT resolve an async tool (the Task is not
+        // awaited), which is exactly why handleAsync exists.
+    var respSync: any = server.handle(tooLcall("fetch_user", { "id": "u1" }))
+    var textSync: any = respSync["result"]["content"][0]["text"]
+    if (!strings.contains(string(textSync), "Ada Lovelace")) { pass("sync handle() does not resolve an async tool (use handleAsync)") }
+    else { fail("sync contrast", "unexpectedly resolved: " + string(textSync)) }
+
+    println("══════════════════════════════════════════")
+    test.report(passed, failed, failures, test.now() - start)
+}
